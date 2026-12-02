@@ -1,7 +1,7 @@
 {
   "name": "account-meter",
-  "version": "1.4.0",
-  "description": "Reports the estimated cost of Claude Code sessions per Claude account to claude-accounts (no content, no model request); in a claude-accounts box it measures the 5-hour / 7-day usage instead.",
+  "version": "1.5.0",
+  "description": "Reports the estimated cost of Claude Code sessions per Claude account to claude-accounts (no content, no model request) and keeps the 5-hour / 7-day usage of the active account in a local file; in a claude-accounts box it measures that usage instead.",
   "author": {
     "name": "wemotion GmbH"
   },

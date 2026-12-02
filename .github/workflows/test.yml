@@ -2,11 +2,16 @@
 # A release tag is only made from main after this is green (README "Release").
 #
 # Claude Code runs the tests itself (`claude plugin test`, the engine's own
-# test host; no login, no model request). The binary is pinned like the box
-# image (kubernetes-backbone-hetzner tools/claude-accounts/box/Dockerfile):
-# version and SHA256 from
+# test host; no login, no model request), on two pinned binaries:
+#   - the box image's (kubernetes-backbone-hetzner tools/claude-accounts/box/
+#     Dockerfile): the module must load there and the box meter work. Without
+#     hooks/reporter.test.ts, which mocks fs.rename, an event that version lacks
+#     (the limits file needs it; README "Limits file");
+#   - a newer one with $.fs.rename: every test.
+# Version and SHA256 from
 #   https://downloads.claude.ai/claude-code-releases/<version>/manifest.json
-# (platforms.linux-x64.checksum). Bump both together.
+# (platforms.linux-x64.checksum). Bump both together; the box line with the box
+# image.
 name: test
 
 on:
@@ -18,11 +23,23 @@ permissions:
 
 jobs:
   test:
+    name: test (Claude Code ${{ matrix.claude }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - claude: 2.1.301 # the box image's
+            sha256: bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222
+            skip: hooks/reporter.test.ts
+          - claude: 2.1.334
+            sha256: 38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05
+            skip: ''
     env:
-      CLAUDE_VERSION: 2.1.301
-      CLAUDE_SHA256: bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222
+      CLAUDE_VERSION: ${{ matrix.claude }}
+      CLAUDE_SHA256: ${{ matrix.sha256 }}
+      SKIP_TESTS: ${{ matrix.skip }}
       DISABLE_AUTOUPDATER: '1'
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
     steps:
@@ -52,4 +69,7 @@ jobs:
         run: claude plugin validate .
 
       - name: Plugin tests
-        run: claude plugin test
+        run: |
+          set -eu
+          if [ -n "$SKIP_TESTS" ]; then rm -f -- $SKIP_TESTS; echo "left out: $SKIP_TESTS"; fi
+          claude plugin test
