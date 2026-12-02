@@ -7,6 +7,7 @@ import type {
   EngineInterface, HttpInit, HttpResponse, SessionEndInput, SessionRateLimit, TurnCompleteInput, TurnStartInput,
 } from 'claude-code'
 import { hmacSha256Hex, randomHex, sha256Hex, utf8 } from './crypto'
+import { accountLabel, buildLimits, canRename, LABEL_TTL_MS, LIMITS_DIR, LIMITS_NAME, limitsLine, writeLimits } from './limits'
 
 // The only address this plugin sends to (scripts/check-surface.sh checks it).
 export const REPORT_URL = 'https://ai-accounts.k8s.backbone.canou.io/report/v1/usage'
@@ -31,7 +32,8 @@ export const WATCH_MS = 1_000
 const HOOK_MS = 5_000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-export type Identity = { uuid: string; key: string; email: string | null }
+// org and name only for the limits file's short name (limits.ts).
+export type Identity = { uuid: string; key: string; email: string | null; org: string; name: string | null }
 export type Check = { five_hour_resets_at?: number; seven_day_resets_at?: number }
 export type Item = {
   readonly seq: number
@@ -218,10 +220,19 @@ export type Reporter = {
   // The session whose cost this process follows: the last sum seen and its
   // key for the app.
   tracked: Tracked | null
-  // Main-loop turns seen starting in this process.
-  turns: Set<string>
+  // Main-loop turns seen starting in this process, with `switches` at their start.
+  turns: Map<string, number>
   // Who the cost since the last reading belongs to; undefined: not looked yet.
   who: Identity | null | undefined
+  // Switches to another account noticed so far: a turn that ran across one may
+  // carry the old account's limits.
+  switches: number
+  // The config folder ($CLAUDE_CONFIG_DIR, else ~/.claude); undefined: not looked yet.
+  dir: string | null | undefined
+  label: { key: string; label: string | null; at: number } | null
+  lastLimits: { at: number; path: string; text: string } | null
+  // Whether the engine moves a file in one step; asked at the first file.
+  renames: boolean | undefined
   watch: { cancel: () => void } | null
   // Readings one at a time: one that overtook another would look like a fall.
   chain: Promise<unknown>
@@ -256,7 +267,8 @@ export function newReporter(): Reporter {
   return {
     processId: randomHex(8), seq: 0, version: 'unknown',
     file: undefined, stamp: null, current: null, fileNote: 'not read yet',
-    tracked: null, turns: new Set(), who: undefined, watch: null, chain: Promise.resolve(), accounts: new Map(),
+    tracked: null, turns: new Map(), who: undefined, switches: 0, dir: undefined, label: null,
+    lastLimits: null, renames: undefined, watch: null, chain: Promise.resolve(), accounts: new Map(),
     timer: null, inflight: null, lastReport: null, lastAnswer: null, clockHint: false, logged: new Set(),
     hinted: new Set(),
   }
@@ -301,9 +313,16 @@ function hintUnknown($: EngineInterface, r: Reporter, who: Identity): void {
 async function accountFile($: EngineInterface, r: Reporter): Promise<string | null> {
   if (r.file !== undefined) return r.file
   const dir = await $.env.get('CLAUDE_CONFIG_DIR')
-  const base = dir || homeFromRoot($.plugin.root)
+  const home = dir ? null : homeFromRoot($.plugin.root)
+  const base = dir || home
   r.file = base ? joinPath(base, '.claude.json') : null
+  r.dir = dir || (home ? joinPath(home, '.claude') : null)
   return r.file
+}
+
+async function configDir($: EngineInterface, r: Reporter): Promise<string | null> {
+  if (r.dir === undefined) await accountFile($, r)
+  return r.dir ?? null
 }
 
 // Who this process works for, from oauthAccount in .claude.json. The file is
@@ -335,7 +354,9 @@ async function identity($: EngineInterface, r: Reporter): Promise<Identity | nul
     const acc = isObj(cfg) && isObj(cfg.oauthAccount) ? cfg.oauthAccount : null
     const uuid = normalizeUuid(acc?.accountUuid)
     const email = typeof acc?.emailAddress === 'string' ? acc.emailAddress : null
-    r.current = uuid ? { uuid, key: before?.uuid === uuid ? before.key : reportKey(uuid), email } : null
+    const org = typeof acc?.organizationUuid === 'string' ? acc.organizationUuid : ''
+    const name = typeof acc?.displayName === 'string' ? acc.displayName : null
+    r.current = uuid ? { uuid, key: before?.uuid === uuid ? before.key : reportKey(uuid), email, org, name } : null
     r.fileNote = uuid ? path : `no oauthAccount.accountUuid in ${path}`
     r.stamp = s
   } catch {
@@ -384,7 +405,10 @@ async function growth($: EngineInterface, r: Reporter, who: Identity | null): Pr
 // account's, from now on the new one's. Callers hold the chain.
 async function observe($: EngineInterface, r: Reporter): Promise<Identity | null> {
   const now = await identity($, r)
-  if (r.who !== undefined && (r.who?.uuid ?? null) !== (now?.uuid ?? null)) await growth($, r, r.who)
+  if (r.who !== undefined && (r.who?.uuid ?? null) !== (now?.uuid ?? null)) {
+    r.switches++
+    await growth($, r, r.who)
+  }
   r.who = now
   return now
 }
@@ -548,8 +572,8 @@ export function reporterTurnStart($: EngineInterface, r: Reporter, e: TurnStartI
 async function turnStart($: EngineInterface, r: Reporter, e: TurnStartInput): Promise<void> {
   try {
     await observe($, r)
-    r.turns.add(e.turnId)
-    if (r.turns.size > MAX_OPEN_TURNS) r.turns.delete(r.turns.values().next().value!)
+    r.turns.set(e.turnId, r.switches)
+    if (r.turns.size > MAX_OPEN_TURNS) r.turns.delete(r.turns.keys().next().value!)
     const sid = await $.session.id()
     if (r.tracked && r.tracked.sid === sid) return
     // The first turn of this session in this process: what it cost so far
@@ -570,11 +594,14 @@ export function reporterTurnComplete($: EngineInterface, r: Reporter, e: TurnCom
 
 async function turnComplete($: EngineInterface, r: Reporter, e: TurnCompleteInput): Promise<void> {
   try {
+    const switchesAtStart = r.turns.get(e.turnId)
     const known = r.turns.delete(e.turnId)
     // A switch not noticed yet: what grew before it is the old account's.
     const who = await observe($, r)
     const sid = await $.session.id()
     const now = await reading($)
+    // Limits only from a turn with responses of its own that ran wholly for this account.
+    if (switchesAtStart === r.switches && who && e.usage) await limitsAfterTurn($, r, who, now.rateLimits)
     if (now.usd === null) {
       r.tracked = null
       return
@@ -588,6 +615,30 @@ async function turnComplete($: EngineInterface, r: Reporter, e: TurnCompleteInpu
     // Reset times only from a turn with responses of its own, never older ones.
     const check = e.usage ? checkFrom(now.rateLimits, Math.floor((await $.clock.now()) / 1000)) : undefined
     book(r, who, r.tracked.key, span, check)
+  } catch {
+    // never disturb the session
+  }
+}
+
+// The limits the turn's responses reported go to the limits file (limits.ts).
+// Never throws: a failure leaves the file as it was, the next turn tries again.
+async function limitsAfterTurn($: EngineInterface, r: Reporter, who: Identity, limits: readonly SessionRateLimit[]): Promise<void> {
+  try {
+    const dir = await configDir($, r)
+    if (!dir) return
+    const now = await $.clock.now()
+    const measured = buildLimits(limits, null, now)
+    if (!measured) return // no limits here (API key, gateway)
+    const path = joinPath(joinPath(dir, LIMITS_DIR), LIMITS_NAME)
+    const tmp = `${path}.${r.processId}.tmp`
+    r.renames ??= await canRename($, tmp)
+    if (!r.renames) return
+    const key = `${who.uuid}|${who.org}|${who.name ?? ''}`
+    if (!r.label || r.label.key !== key || now - r.label.at >= LABEL_TTL_MS) {
+      r.label = { key, label: await accountLabel($, joinPath(joinPath(dir, 'account-switcher'), 'accounts'), who), at: now }
+    }
+    const file = { ...measured, account: r.label.label }
+    if (await writeLimits($, path, tmp, file)) r.lastLimits = { at: now, path, text: limitsLine(file) }
   } catch {
     // never disturb the session
   }
@@ -627,6 +678,10 @@ export async function reporterStatus($: EngineInterface, r: Reporter): Promise<s
   lines.push(who ? `Account: ${who.email ?? `key ${who.key}`}` : `Account: none, nothing is reported (${r.fileNote})`)
   lines.push(`Last report: ${r.lastReport ? `${iso(r.lastReport.at)}, ${r.lastReport.text}` : 'none yet'}`)
   lines.push(`Last answer: ${r.lastAnswer ? `${iso(r.lastAnswer.at)}, ${r.lastAnswer.text}` : 'none yet'}`)
+  const limits = r.lastLimits
+    ? `${iso(r.lastLimits.at)}, ${r.lastLimits.text} into ${r.lastLimits.path}`
+    : r.renames === false ? 'none, this Claude Code cannot move a file in one step (a newer one writes it)' : 'nothing written yet'
+  lines.push(`Limits file: ${limits}`)
   if (r.clockHint) lines.push("Note: claude-accounts says this computer's clock is off by more than 5 minutes.")
   const open: string[] = []
   for (const a of r.accounts.values()) {

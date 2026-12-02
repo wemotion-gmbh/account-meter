@@ -2,11 +2,15 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { hmacSha256Hex } from './crypto'
+import { canRename } from './limits'
 import { checkFrom, classify, homeFromRoot, MAX_ITEMS, normalizeUuid, REPORT_URL, reportKey, sessionKey, unknownHint, WATCH_MS } from './reporter'
 
 const T0 = Date.parse('2026-10-17T08:00:00Z')
 const MIN = 60_000
 const FILE = '/cfg/.claude.json'
+const LIMITS = '/cfg/account-meter/usage.json'
+// The account switcher's folder of saved accounts under /cfg (a mocked file here).
+const SWITCHER = ['/cfg', 'account-switcher', 'accounts'].join('/')
 const A = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const B = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
 const FIVE = '2026-10-17T10:00:00Z' // ahead of T0
@@ -47,6 +51,18 @@ describe('identity and cross-check helpers', () => {
     expect(checkFrom([{ kind: 'five_hour', percentUsed: 1, resetsAt: '2026-10-17T07:59:59Z' }, { kind: 'seven_day', percentUsed: 2 }], now))
       .toBe(undefined)
     expect(checkFrom([], now)).toBe(undefined)
+  })
+})
+
+describe('limits file helpers', () => {
+  test('an engine without $.fs.rename (Claude Code 2.1.301, the box image) cannot move a file; one with it can', async () => {
+    const tmp = '/cfg/account-meter/usage.json.0123456789abcdef.tmp'
+    expect(await canRename({ fs: {} } as never, tmp)).toBe(false)
+    const calls: string[][] = []
+    const missing = { fs: { rename: async (from: string, to: string) => { calls.push([from, to]); throw new Error(`ENOENT ${from}`) } } }
+    expect(await canRename(missing as never, tmp)).toBe(true)
+    expect(calls).toEqual([[tmp, tmp]])
+    expect(await canRename({ fs: { rename: async () => undefined } } as never, tmp)).toBe(true)
   })
 })
 
@@ -99,7 +115,11 @@ function world(on: On, o: { env?: Record<string, string> } = {}) {
       { kind: 'seven_day', percentUsed: 20, resetsAt: SEVEN },
     ] as { kind: string; percentUsed: number; resetsAt?: string }[],
     files: new Map<string, { text: string; mtimeMs: number }>(),
-    reads: 0,
+    reads: 0, // of the account file
+    writes: [] as string[],
+    renames: [] as [string, string][],
+    failRename: false,
+    renameCalls: 0,
     posts: [] as Post[],
     replies: [] as Reply[], // queued answers; when empty: a receipt with every item ok
     envNames: [] as string[],
@@ -137,8 +157,32 @@ function world(on: On, o: { env?: Record<string, string> } = {}) {
   on('fs.read', (_$, e) => {
     const f = w.files.get(e.path)
     if (!f) throw new Error(`ENOENT ${e.path}`)
-    w.reads++
+    if (e.path === FILE) w.reads++
     return { value: f.text } as never
+  })
+  on('fs.write', (_$, e) => {
+    w.writes.push(e.path)
+    w.files.set(e.path, { text: e.text, mtimeMs: fileClock++ })
+    return { value: undefined } as never
+  })
+  on('fs.rename', (_$, e) => {
+    w.renameCalls++
+    const f = w.files.get(e.from)
+    if (!f || w.failRename) throw new Error(`EACCES ${e.from}`)
+    w.files.delete(e.from)
+    w.files.set(e.to, f)
+    w.renames.push([e.from, e.to])
+    return { value: undefined } as never
+  })
+  on('fs.remove', (_$, e) => {
+    if (!w.files.delete(e.path)) throw new Error(`ENOENT ${e.path}`)
+    return { value: undefined } as never
+  })
+  on('fs.list', (_$, e) => {
+    const dir = `${e.path.replace(/\/+$/, '')}/`
+    const names = [...w.files.keys()].filter(k => k.startsWith(dir) && !k.slice(dir.length).includes('/'))
+    if (names.length === 0) throw new Error(`ENOENT ${e.path}`)
+    return { value: names.map(k => ({ name: k.slice(dir.length), kind: 'file', size: 1, mtimeMs: 1, isLink: false })) } as never
   })
   on('http.fetch', async ($, e) => {
     const init = (e.init ?? {}) as Init
@@ -172,8 +216,10 @@ function world(on: On, o: { env?: Record<string, string> } = {}) {
 type World = ReturnType<typeof world>
 
 let fileClock = 1
-function login(w: World, uuid: string | null, email = 'a@example.test') {
-  const cfg = uuid === null ? { numStartups: 3, primaryApiKey: 'not-read' } : { numStartups: 3, oauthAccount: { accountUuid: uuid, emailAddress: email } }
+function login(w: World, uuid: string | null, email = 'a@example.test', more: Record<string, string> = {}) {
+  const cfg = uuid === null
+    ? { numStartups: 3, primaryApiKey: 'not-read' }
+    : { numStartups: 3, oauthAccount: { accountUuid: uuid, emailAddress: email, ...more } }
   w.files.set(FILE, { text: JSON.stringify(cfg), mtimeMs: fileClock++ })
 }
 
@@ -859,6 +905,96 @@ describe('reporter', () => {
     expect(st.text).not.toContain(A)
     const other = await $.command.run({ command: 'account-meter', args: 'reset' } as never)
     expect(other.text).toBe('Usage: /account-meter status')
+  })
+
+  test('limits file: each turn with responses of its own writes the 5h / 7d usage, short name only, in one step', async ($, on) => {
+    const w = world(on)
+    const ORG = '11111111-2222-4333-8444-555555555555'
+    login(w, A, 'laura@example.test', { displayName: 'Laura Beispiel', organizationUuid: ORG })
+    const clock = mock.clock(on, { now: T0 })
+    await start($)
+    await turn($, w, 0.1)
+    const text = w.files.get(LIMITS)?.text ?? ''
+    expect(JSON.parse(text)).toEqual({
+      schema: 1, account: 'laura', source: 'response', measured_at: '2026-10-17T08:00:00Z',
+      five_hour: { percent: 10, resets_at: FIVE }, seven_day: { percent: 20, resets_at: SEVEN },
+    })
+    for (const secret of ['laura@example.test', A, ORG, 'Beispiel']) expect(text).not.toContain(secret)
+    // written beside it and moved over it, nothing left behind
+    expect(w.renames.length).toBe(1)
+    expect(w.renames[0]![0]).toMatch(/^\/cfg\/account-meter\/usage\.json\.[0-9a-f]{16}\.tmp$/)
+    expect(w.renames[0]![1]).toBe(LIMITS)
+    expect([...w.files.keys()].filter(k => k.endsWith('.tmp'))).toEqual([])
+    // a turn without responses of its own (a slash command) writes nothing; the next answer does
+    await clock.advance(30_000)
+    w.rate = [{ kind: 'five_hour', percentUsed: 12.5, resetsAt: FIVE }, { kind: 'seven_day', percentUsed: 21, resetsAt: SEVEN }]
+    await turn($, w, 0.1, { usage: false })
+    expect(w.renames.length).toBe(1)
+    await turn($, w, 0.2)
+    expect(JSON.parse(w.files.get(LIMITS)!.text)).toMatchObject({ measured_at: '2026-10-17T08:00:30Z', five_hour: { percent: 12.5 } })
+    expect(w.renameCalls).toBe(w.renames.length + 1) // asked once per process whether it can move a file
+    const st = await $.command.run({ command: 'account-meter', args: 'status' } as never)
+    expect(st.text).toMatch(/Limits file: 2026-10-17T08:00:30Z, 5h 13% 7d 21% \(laura\) into \/cfg\/account-meter\/usage\.json/)
+  })
+
+  test('limits file: the account switcher\'s label, nothing else from its file', async ($, on) => {
+    const w = world(on)
+    const ORG = '11111111-2222-4333-8444-555555555555'
+    login(w, A, 'marc@example.test', { displayName: 'Marc Beispiel', organizationUuid: ORG })
+    w.files.set(`${SWITCHER}/${A}_${ORG}.json`, {
+      text: JSON.stringify({ accountUuid: A, organizationUuid: ORG, label: 'marc-work', email: 'marc@example.test', claudeAiOauth: { accessToken: 'tok-secret' } }),
+      mtimeMs: 1,
+    })
+    mock.clock(on, { now: T0 })
+    await start($)
+    await turn($, w, 0.1)
+    const text = w.files.get(LIMITS)!.text
+    expect(JSON.parse(text).account).toBe('marc-work')
+    expect(text).not.toContain('tok-secret')
+    expect(text).not.toContain('marc@example.test')
+  })
+
+  test('limits file: a newer measurement from another process stays; an older one is replaced', async ($, on) => {
+    const w = world(on)
+    login(w, A, 'a@example.test', { displayName: 'Alex' })
+    const clock = mock.clock(on, { now: T0 })
+    const newer = JSON.stringify({ schema: 1, account: 'other', source: 'response', measured_at: '2026-10-17T08:00:10Z', five_hour: null, seven_day: null })
+    w.files.set(LIMITS, { text: newer, mtimeMs: 1 })
+    await start($)
+    await turn($, w, 0.1)
+    expect(w.files.get(LIMITS)!.text).toBe(newer)
+    expect(w.renames.length).toBe(0)
+    await clock.advance(20_000)
+    await turn($, w, 0.2)
+    expect(JSON.parse(w.files.get(LIMITS)!.text)).toMatchObject({ account: 'alex', measured_at: '2026-10-17T08:00:20Z' })
+  })
+
+  test('limits file: a turn across a switch to another account writes nothing; the next one does', async ($, on) => {
+    const w = world(on)
+    login(w, A, 'a@example.test', { displayName: 'Alex' })
+    mock.clock(on, { now: T0 })
+    await start($)
+    await turn($, w, 0.1, { between: () => login(w, B, 'b@example.test', { displayName: 'Bea' }) })
+    expect(w.files.has(LIMITS)).toBe(false)
+    await turn($, w, 0.2)
+    expect(JSON.parse(w.files.get(LIMITS)!.text).account).toBe('bea')
+  })
+
+  test('limits file: no limits (API key, gateway), no file; a failed move leaves nothing behind and never reaches the session', async ($, on) => {
+    const w = world(on)
+    login(w, A)
+    w.rate = [{ kind: 'spend_limit', percentUsed: 120 }]
+    const clock = mock.clock(on, { now: T0 })
+    await start($)
+    await turn($, w, 0.1)
+    expect(w.writes.filter(p => p.startsWith('/cfg/account-meter/'))).toEqual([])
+    w.rate = [{ kind: 'five_hour', percentUsed: 10, resetsAt: FIVE }]
+    w.failRename = true
+    await turn($, w, 0.2)
+    expect(w.files.has(LIMITS)).toBe(false)
+    expect([...w.files.keys()].filter(k => k.endsWith('.tmp'))).toEqual([])
+    await clock.advance(MIN)
+    expect(sent(w).length).toBeGreaterThan(0) // the cost still goes out
   })
 })
 

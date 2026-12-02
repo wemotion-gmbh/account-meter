@@ -5,11 +5,11 @@ overview of its Claude accounts. One plugin, two modes, chosen by where it runs:
 
 | Mode | When | What |
 |---|---|---|
-| **reporter** | everywhere (installed from the wemotion marketplace, or `--plugin-dir`) | reports the **estimated cost in USD** of each Claude Code session to claude-accounts, per Claude account |
+| **reporter** | everywhere (installed from the wemotion marketplace, or `--plugin-dir`) | reports the **estimated cost in USD** of each Claude Code session to claude-accounts, per Claude account, and keeps the 5-hour / 7-day usage of the active account in a local file (`account-meter/usage.json`) |
 | **box** | only when the plugin folder is `/opt/claude-box/plugin` (the claude-accounts box image) | measures the 5-hour / 7-day usage of the box's account without a model request and writes `~/.claude-box/usage.json` |
 
-`/account-meter status` shows the mode, the account, the last report, the last answer and what is
-still waiting.
+`/account-meter status` shows the mode, the account, the last report, the last answer, what is
+still waiting and the last limits file.
 
 ## Install
 
@@ -33,7 +33,8 @@ file is looked at every second (`stat`; read only when it changed). Every Claude
 config folder shares it, and a `/login` in any of them switches them all: what grew up to that
 moment counts for the old account, from then on for the new one, also in the middle of a turn. A
 file that is half written or missing for a moment keeps the account known so far. Without an `accountUuid` (API key, gateway) nothing is reported. The plugin
-reads no environment variable but `CLAUDE_CONFIG_DIR`, never a token, and asks Anthropic nothing.
+reads no environment variable but `CLAUDE_CONFIG_DIR`, never a token (of the account switcher's
+file for this account it takes the label only, see **Limits file**), and asks Anthropic nothing.
 
 **What counts.** Claude Code's own cost estimate (`/cost`, list price unless managed settings set
 other prices), as the growth per session in this process:
@@ -67,8 +68,8 @@ other prices), as the growth per session in this process:
 - `check`: the reset times of the turn's rate limits, only to cross-check against the box
   measurement of that account (a wrong account is refused), never shown.
 
-No prompts, answers, file names, paths, repositories, hostnames or tokens. Nothing is stored on
-disk: a crash loses at most the last minute ("rather too little than twice").
+No prompts, answers, file names, paths, repositories, hostnames or tokens. Nothing of the cost is
+stored on disk: a crash loses at most the last minute ("rather too little than twice").
 
 **Where.** Only `POST https://ai-accounts.k8s.backbone.canou.io/report/v1/usage`
 (`scripts/check-surface.sh` checks this in CI). No redirect is trusted: only a `200` with a JSON
@@ -92,6 +93,34 @@ AI-Accounts hinterlegt, Kosten werden nicht erfasst." (nothing more goes to the 
 `404`, `5xx`, timeout, no JSON): kept, sent again in the next round. An item never changes after its
 first sending. The session is never disturbed otherwise: no other toast, no status line, no model request.
 
+**Limits file.** After each turn with model responses of its own, the 5-hour and 7-day usage those
+responses reported (Claude Code's own reading, `$.session.usage()`, no request of its own) goes to
+`$CLAUDE_CONFIG_DIR/account-meter/usage.json`, else `~/.claude/account-meter/usage.json`, for
+programs on the machine that show it (a status bar, the board of the team cockpit via
+rechner-bruecke) without asking anyone:
+
+```json
+{"schema":1,"account":"laura","source":"response","measured_at":"2026-10-17T08:00:00Z",
+ "five_hour":{"percent":10,"resets_at":"2026-10-17T10:00:00Z"},
+ "seven_day":{"percent":20,"resets_at":"2026-10-20T00:00:00Z"}}
+```
+
+- field names as in the box's `usage.json`; times in UTC without milliseconds; `percent` 0..100 (at
+  most one decimal); a window the responses did not report is `null`;
+- `account`: the label the account switcher gives this account, else the first word of the
+  account's display name in lower case (`Laura Beispiel` → `laura`). Of the switcher's file for this
+  account (`<config folder>/account-switcher/accounts/<uuid>[_<org>].json`, read at most every
+  5 min) only `label` is taken; that file also holds the account's tokens, nothing else of it is
+  kept or passed on. No e-mail, no ID, no token in `usage.json`;
+- written beside it first (`usage.json.<process>.tmp`) and moved over it in one step
+  (`$.fs.rename`): a reader finds the old file or the new one, never half of one. A file that
+  already holds a newer `measured_at` (another window) is left as it is;
+- nothing is written for a turn during which the account switched, a turn without responses of its
+  own (a slash command) or an account without rate limits (API key, gateway). The file stays when
+  no window runs any more: `measured_at` tells how old it is;
+- needs a Claude Code with `$.fs.rename` (CI: 2.1.334). 2.1.301, the box image's, has none: there
+  the plugin runs as before and writes no file (`/account-meter status` says so).
+
 ## Box mode
 
 In the box image the plugin is copied to `/opt/claude-box/plugin/` and loaded by
@@ -109,7 +138,7 @@ also right after a start, which then skips the start offset. A file that is half
 for a moment is no switch, and the measuring child rewriting it is none either. Errors back off up to
 30 min.
 `usage.json` is written atomically and read by the box agent. `/clear` and `/resume` keep the meter
-running.
+running. Box mode needs nothing newer than Claude Code 2.1.301 (the box image's).
 
 ## Develop
 
@@ -118,6 +147,10 @@ claude plugin test            # all tests (engine test host, mocked world)
 ./scripts/check-surface.sh    # fetch only our host, no auth, reporter env CLAUDE_CONFIG_DIR only
 claude plugin validate .
 ```
+
+CI runs them on two pinned Claude Code versions: every test on 2.1.334, and on 2.1.301, the box
+image's, all but `hooks/reporter.test.ts` (it mocks `fs.rename`, an event 2.1.301 does not know),
+so the module is known to load and the box meter to work there.
 
 Try it on a machine: `claude --plugin-dir <this folder>`, then `/account-meter status`.
 
